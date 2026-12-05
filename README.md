@@ -64,6 +64,14 @@ The installer walks through, and reuses anything already present:
 The cliff at Q3_K_M is why quant selection is machine-adapted: one GiB too much and
 throughput collapses by 6×.
 
+**Qwen4 wants an SSD.** Its second GGUF shard is almost entirely the *engram*: a
+per-layer n-gram embedding table (160 M rows × 128 values — 11.5 GB at the IQ4_NL
+precision bundled with the UD quants). llama.cpp mmaps it and reads rows on demand
+(up to 16 scattered random reads per generated token; a 32k-token prefill touches
+~1.6 GB of pages), so decoding is bound by the drive's random-read latency rather
+than its throughput — a hard disk collapses generation. The table stays out of the
+RAM hot set: its pages are file-backed and evictable under memory pressure.
+
 ## llama.cpp flags used
 
 From the fork (see its branch for implementation details):
