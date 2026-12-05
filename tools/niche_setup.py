@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """niche_setup — le moteur sans écran du port cache-MoE niche : état de la machine,
-choix du MODÈLE (un seul à la fois : LFM2.5-24B-A2B, Qwen3.6-35B-A3B, Gemma-4-26B-A4B,
-GLM-4.7-Flash, ou n'importe quel autre GGUF d'unsloth dénichable sur HF — le menu
+choix du MODÈLE (un seul à la fois : LFM2.5-24B-A2B, Qwen3.6-35B-A3B, Qwen4-35B-A3B,
+Gemma-4-26B-A4B, GLM-4.7-Flash, ou n'importe quel autre GGUF d'unsloth dénichable sur HF — le menu
 les liste avec leur taille et un avertissement quand même le plus petit quant ne tient
 pas dans le budget RAM) puis d'une
 QUANTIZATION ADAPTÉE À LA MACHINE (l'API HF
@@ -115,8 +115,21 @@ MODELS = [
          evite={"UD-Q3_K_XL": "> 13.6 GiB: past the measured RAM wall (all 48 loop slots are hot)",
                "UD-IQ4_XS": "> 15.7 GiB: does not fit in 15 GiB RAM",
                "UD-Q4_K_XL": "> 17.6 GiB: does not fit in RAM"}),
+    dict(tag="qwen4", nom="Qwen4-35B-A3B", prefix="Qwen4-35B-A3B",
+         repo="unsloth/Qwen4-35B-A3B-GGUF",
+         note="35B MoE (3B active), MTP natif, PLE/engram mmap SSD — GGUF 2 shards, 21.8 GiB au total",
+         fallback=("UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", 11876524128),
+         split=2,
+         serve="serve-qwen4.sh", envfile="machine-qwen4.env", mtp=True, ctx_defaut=8192,
+         ctxs=[(4096, "KV≈61 MiB — un peu plus de place pour le bank"),
+               (8192, "calibré 2026-12-05 : bank 4864 optimal (tg 32.1), plafond 5888"),
+               (16384, "KV≈242 MiB — le bank fond d'~121 MiB par 8k"),
+               (32768, "KV≈484 MiB — surveille le hit rate"),
+               (65536, "KV≈968 MiB — bank ~4017 MiB (plancher 1024 si OOM), tg en baisse"),
+               (131072, "KV≈1936 MiB — bank ~3049 MiB, hit rate à surveiller ; natif 1M")],
+         mesure={"UD-IQ2_XXS": "tg 32.1 mesuré 05/12 — bank 4864, hit 99.8 %"}),
 ]
-BRANCHE = "moe-expert-cache"
+BRANCHE = "moe-expert-cache-v111"
 FORK = "https://github.com/yrougy/llama-moe-cache.git"
 
 # modèles choisis dynamiquement dans la liste unsloth (hors catalogue) : leur entrée est
@@ -186,11 +199,14 @@ def gguf_dirs() -> list:
 
 def quant_of(fname: str, prefix: str) -> str:
     """le suffixe de quant d'un fichier : UD-Q2_K_XL ggé de « prefix-UD-Q2_K_XL.gguf ».
-    Accepte les chemins de dépôt (sous-dossier + .gguf_file) via guf_name."""
+    Accepte les chemins de dépôt (sous-dossier + .gguf_file) via guf_name ; le suffixe de
+    shard « -00001-of-00002 » est retiré pour matcher les clés mesure/evite des quants split."""
     n = guf_name(fname)
     if n.startswith(prefix + "-"):
         n = n[len(prefix) + 1:]
-    return n[:-len(".gguf")] if n.endswith(".gguf") else n
+    if n.endswith(".gguf"):
+        n = n[:-len(".gguf")]
+    return re.sub(r"-\d{5}-of-\d{5}$", "", n)
 
 
 def guf_name(fname: str) -> str:
@@ -199,11 +215,7 @@ def guf_name(fname: str) -> str:
     return Path(fname).name.removesuffix("_file")
 
 
-def repo_path(m, local: str) -> str:
-    """chemin dans le dépôt HF pour un nom local (sous-dossier mainline + .gguf_file si le
-    modèle est de ce layout) — inverse de guf_name, pour reprendre un téléchargement."""
-    ml = m.get("mainline")
-    return f"{ml}/{local}_file" if ml else local
+
 
 
 def deja_present(m) -> Path | None:
@@ -211,11 +223,12 @@ def deja_present(m) -> Path | None:
     d'abord, puis ceux mesurés bons sur la machine de dev, puis le plus gros."""
     matches = []
     for d in [model_dir()] + gguf_dirs():
-        matches += [c for c in d.glob(m["prefix"] + "-*.gguf")
+        matches += [c for c in d.glob("**/" + m["prefix"] + "-*.gguf")   # ** : quants split en sous-répertoire
                     if "mmproj" not in c.name and c.stat().st_size > 2**30]
     if not matches:
         return None
     return max(matches, key=lambda c: (c.parent == model_dir(),
+                                       "-00001-of-" in c.name,   # llama.cpp attend le shard 1 en -m
                                        quant_of(c.name, m["prefix"]) in m.get("mesure", {}),
                                        c.stat().st_size))
 
@@ -353,6 +366,28 @@ def download(ui, m, fname: str, target: Path, minsize: int) -> bool:
         return False
     part.rename(target)
     ui.ok(f"{m['tag']}: {sz // 2**20} MiB in place")
+    return True
+
+
+def download_family(ui, m, fname: str, target: Path, minsize: int) -> bool:
+    """descend le GGUF choisi PUIS tous ses shards si la famille est split (m['split'] = nombre
+    de shards) : llama.cpp attend le shard 00001 en -m mais refuse de démarrer si les frères
+    manquent. Tailles des shards inconnues du listing (sous-répertoires) : plancher à la
+    moitié du minimum du shard principal — les shards pèsent à-peu-près le même. Les frères
+    sont posés à côté du shard principal (même répertoire), layout du dépôt HF préservé."""
+    if not download(ui, m, fname, target, minsize):
+        return False
+    n = m.get("split")
+    if not n:
+        return True
+    if not re.search(r"-\d{5}-of-" + f"{n:05d}" + r"\.gguf$", fname):
+        ui.warn(f"{m['tag']}: {fname} ne ressemble pas à un split en {n} shards — à vérifier")
+        return True
+    for i in range(1, n + 1):
+        sib = re.sub(r"-\d{5}-of-", f"-{i:05d}-of-", fname)
+        if sib != fname and not download(ui, m, sib, target.parent / Path(sib).name,
+                                         max(2**30, minsize // 2)):
+            return False
     return True
 
 
@@ -543,16 +578,16 @@ def models_step(ui, info, mods: list) -> dict:
                 continue
         # ni poids complet ni envie de celui trouvé : choisir un quant adapté et le descendre
         part = None
-        for p in model_dir().glob(m["prefix"] + "-*.gguf.part"):
+        for p in model_dir().glob("**/" + m["prefix"] + "-*.gguf.part"):   # ** : quants split en sous-répertoire
             part = p
             break
         if part is not None:
             ui.warn(f"{m['tag']}: interrupted download already there — {part.name}")
             if ui.ask(f"{m['tag']}: resume this download?", ["resume", "skip"], "resume") == "skip":
                 continue
-            fname = part.name[:-len(".part")]
-            if download(ui, m, repo_path(m, fname), model_dir() / fname, max(2**30, int(part.stat().st_size * 0.5))):
-                prets[m["tag"]] = model_dir() / fname
+            rel = str(part.relative_to(model_dir()))[:-len(".part")]
+            if download_family(ui, m, rel, model_dir() / rel, max(2**30, int(part.stat().st_size * 0.5))):
+                prets[m["tag"]] = model_dir() / rel
             if m["tag"] in prets:
                 ram_warn(ui, m, prets[m["tag"]])
             continue
@@ -560,8 +595,8 @@ def models_step(ui, info, mods: list) -> dict:
         if ch is None:
             continue
         fname, octets = ch
-        cible = model_dir() / guf_name(fname)
-        if download(ui, m, fname, cible, max(2**30, int(octets * 0.99))):
+        cible = model_dir() / fname if m.get("split") else model_dir() / guf_name(fname)
+        if download_family(ui, m, fname, cible, max(2**30, int(octets * 0.99))):
             prets[m["tag"]] = cible
             if quant_of(fname, m["prefix"]) != quant_of(m["fallback"][0], m["prefix"]):
                 ui.warn(f"{m['tag']}: quant differs from the seed in {m['envfile']} — the routing profile "
@@ -854,10 +889,13 @@ def model_choix(ui, m, saved=None):
     """parmi les poids de la famille déjà téléchargés (MODEL_DIR + GGUF_DIRS)."""
     cands, seen = [], set()
     for d in [model_dir()] + gguf_dirs():
-        for c in d.glob(m["prefix"] + "-*.gguf"):
-            if "mmproj" not in c.name and c.name not in seen and c.stat().st_size > 2**30:
-                seen.add(c.name)
-                cands.append(c)
+        for c in d.glob("**/" + m["prefix"] + "-*.gguf"):
+            if "mmproj" in c.name or c.name in seen or c.stat().st_size <= 2**30:
+                continue
+            if m.get("split") and "-00001-of-" not in c.name:
+                continue    # en -m on ne pointe que le shard 1 ; la famille se descend entière
+            seen.add(c.name)
+            cands.append(c)
     if not cands:
         ui.warn(f"{m['tag']}: no weights of this family found — use 'download another quant of this family'")
         return None
@@ -1026,7 +1064,7 @@ def settings_step(ui, info, m):
                 continue
             fname, octets = ch
             cible = model_dir() / fname
-            if download(ui, m, fname, cible, max(2**30, int(octets * 0.99))):
+            if download_family(ui, m, fname, cible, max(2**30, int(octets * 0.99))):
                 settings_save(tag, {"MODEL": str(cible)})
                 ui.ok(f"{tag}: MODEL={cible} saved")
                 if ui.ask("the routing profile depends on the quant — recalibrate now (~10 min, GPU busy)?",
