@@ -16,7 +16,7 @@ while time.time() - t0 < dur:
             parts = f.read().split()
         i = next(k for k, x in enumerate(parts) if x.endswith(")"))
         f = parts[i + 1:]
-        minflt, majflt = int(f[6]), int(f[7])
+        minflt, majflt = int(f[7]), int(f[9])  # /proc stat fields 10 and 12 (f[0] = field 3)
         io = open("/proc/%d/io" % pid).read().splitlines()
         kv = dict((x.split(":", 1) + [""])[:2] for x in io if ":" in x)
         rb, wb = int(kv.get("read_bytes", 0) or 0), int(kv.get("write_bytes", 0) or 0)

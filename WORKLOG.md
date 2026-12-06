@@ -271,3 +271,82 @@ change pas les valeurs calculées (GPU dans les deux cas), contrairement au fb.
 
 Exposé : ADAPT= (défaut 512) dans serve.sh et serve-lfm.sh ; ADAPT=0 désactive. ⚠️ servir ADAPT sur
 un binaire public exige le push du commit llama.cpp 0813f9445 (sinon flag inconnu = échec au démarrage).
+
+---
+
+# WORKLOG — investigation n-gram/PLE Qwen4 sur caspar (session du 2026-12-06)
+
+Objectif : comprendre la régression Qwen4-35B vs Qwen3.6 sur machine 15 GiB RAM, table engram
+11,5 Go lazy depuis SSD. **Rapport complet : `NGRAM_INVESTIGATION.md`** (chemin d'exécution
+file:line, audit mémoire, matrice de mesures, hypothèses classées, propositions P0-P3, plan).
+
+## Résultat principal
+L'hypothèse « contention bank MoE ↔ engram » est **fausse comme cause dominante**. Décomposition :
+(1) surcoût **structurel** d'architecture −17 à −19 % (comparaison à chaud 0 I/O : Q4 31-32 vs
+Q36 38,5 tok/s ; persiste en longgen et mode off) ; (2) **bank MoE sous-dimensionné** pour
+prompts divers : 4864 (calibré sur répétitif) → **5632 = +10 % tg** (29,03 → 31,99/31,95,
+vérifié 2×) avec **0 I/O décode** (0 majflt, 0 lecture) ; 5888 ≈ neutre (31,65), 6144 OOM
+compute buffers ; (3) I/O **à froid** de l'engram mineur (−3,5 %, shard 2 évicté : 28,01).
+Hit rates quasi égaux Q4/Q36 (93,90 vs 93,96 %) → la politique de cache n'est pas le facteur.
+
+## Sweep bank (Qwen4, prompt divers, tg/tg2)
+3584→27,6 ; 4096→28,8 ; 4864→29,0 ; 5376→29,8 (hit 95,7 %) ; **5632→32,0** ; 5888→31,7 ; 6144→OOM.
+Experts résidents : 4128/4718/5604/6194/**6485**. Saut 5376→5632 = effet de seuil (experts chauds
+tous residents, uploads scratch disparaissent) ; mécanisme exact [H] à isoler.
+
+## Outils ajoutés / corrigés
+- `tools/ngram_probe.py` : lanceur llama-server + sampler 100 ms (minflt/majflt/read_bytes/
+  MemAvailable/diskstats), résumé par fenêtre warmup/pp/tg/tg2.
+- `tools/ngram_profile.py` : simulation hors-ligne du hash PLE (couverture top-K MiB).
+  Résultat : distribution **plate** (top 64 MiB→48,9 %, top 256 MiB→97,1 %) contrairement aux
+  experts MoE (top 25 %→83-96 %) → **pas de préchargement calibré justifié** pour l'engram.
+- `tools/fadvise_evict.py` : éviction ciblée POSIX_FADV_DONTNEED (test à froid).
+- `tools/majflt.py` : **bug corrigé** (lisait f[6],f[7] = flags/minflt au lieu de f[7],f[9] ;
+  les anciens chiffres « majflt » du WORKLOG étaient des minor faults).
+
+## Faits code (refs)
+PLE : `qwen4exp.cpp:1311-1382` (set_input hôte par ubatch), prefetch hook `1375-1377` →
+`llama-impl.cpp:22`, `can_prefetch` enregistré `llama-model.cpp:1994` ; PLE couche 1 seule ;
+graphe MTP sans PLE. Lazy : `llama-model-loader.h:88-117` (gather hôte, pas d'offload).
+mmap : `llama-mmap.cpp:719` MAP_POPULATE sauté si lazy ranges, `748` MADV_RANDOM.
+`llama-context.cpp:1922` set_inputs **avant** graph_compute (pas de chevauchement prefetch).
+Bank = VRAM (« 5373.84 MiB for 8880.00 MiB of host experts ») ; `cache_complement`
+`llama-moe-cache.cpp:432` (shard 2 isolé, pas de conflit).
+
+## Suites (plan du rapport)
+P0 recalibrage bank 5632 (config seule) ; P1 chevauchement prefetch/calcul ; P2 fenêtre LRU
+engram 256 MiB (faible priorité) ; P3 politique par famille de tenseurs (non justifié ici).
+
+---
+
+# WORKLOG — calibration multi-ctx 8k/32k/64k/128k (session du 2026-12-06, après l'investigation n-gram)
+
+Demande : la calibration ne doit plus concerner seulement le ctx 8k. **Implémenté, calibré (qwen4),
+validé ; non commité.**
+
+## Outils
+- `tools/calibrate.sh` : env `CTX_LIST` (défaut "8192 32768 65536 131072") ; section 5b = pour
+  chaque ctx additionnel, plafond **prédit** par la pente KV puis **mesuré/affiné** (`ceiling_at()` :
+  sonde au seed, doublage, binaire, raffinement > 256 MiB) + paliers tg/pp/hit → bank optimal.
+  Écrit `BANK_MAX_<K>K` / `BANK_BEST_<K>K` / `BEST_TG_<K>K` (K = ctx/1024) dans machine-<TAG>.env.
+  `run_bench` accepte un override CTX (4ᵉ arg).
+- `tools/serve-generic.sh` : bank = valeur calibrée exacte du ctx (`BANK_BEST_<K>K`) sinon
+  extrapolation KV (rétrocompat old env vérifiée) ; plafond = `BANK_MAX_<K>K` sinon plus petit
+  plafond calibré ≥ ctx. `DRY_RUN=1` pour voir le bank choisi sans lancer.
+- `tools/niche_setup.py` : notes ctx menu qwen4 + texte calibrate_step aux mesures du 06/12.
+
+## Calibration qwen4 mesurée (~50 min, log /tmp/calibrate-qwen4-multictx.log)
+| ctx | plafond | best bank | tg | hit |
+|---|---|---|---|---|
+| 8192 | 5888 | 4864 | 32.08 | 99.8 % |
+| 32768 | 5525 | 5525 | 31.39 | 100.0 % |
+| 65536 | 5297 | 5297 | 31.30 | 100.0 % |
+| 131072 | 4585 | 4585 | 31.15 | 99.5 % |
+
+8k reproduit l'ancien calibrage (4864/32.09 ✓). **Fait notable : le plafond mesuré dépasse la
+prédiction linéaire à grand ctx (64k : +256, 128k : +512 MiB)** → l'extrapolation KV seule était
+trop conservative ; la mesure par ctx est justifiée. Best bank = plafond à 32k/64k/128k (tg
+monotone en bank, cohérent avec le bank sweep de l'investigation n-gram).
+
+Caveat : les « best » sont mesurés avec le workload léger de bench.sh (tg répétitif) — le bank
+ optimal pour prompt divers peut être plus haut jusqu'au plafond (cf. 5632 vs 4864 à 8k).
