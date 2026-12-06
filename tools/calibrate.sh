@@ -6,14 +6,20 @@
 #   tools/prof-<TAG>.csv     profil de routage complet (config off, sans cache)
 #   tools/machine-<TAG>.env  paramètres machine (sourceés par serve.sh / serve-lfm.sh) :
 #     MODEL PROFILE PIN THREADS BANK_MAX BANK_BEST CTX_REF KV_MIB_PER_8K OFF_TG BEST_TG BEST_PP BEST_HIT
+#     + par contexte calibré (CTX_LIST) : BANK_MAX_<K>K BANK_BEST_<K>K BEST_TG_<K>K  (K = ctx/1024,
+#     ex. _32K pour 32768) — plafond et bank optimal MESURÉS à ce ctx ; serve-generic.sh les
+#     utilise tels quels au ctx calibré, sinon il extrapolie la pente KV depuis CTX_REF.
 #     MODEL_IS_MOE / MODEL_HAS_NEXTN (sonde GGUF : un modèle dense, ex. Gemma-4 12B, n'a ni profil
 #     ni bank — seul le off baseline et la pente KV sont mesurés ; serve-generic.sh le sert sans cache)
 #   Chaque ligne est VAR=${VAR:-valeur} : une variable déjà exportée a la priorité.
-# Env : CTX (8192) PP_N (2048) TG_N (256) PP_N_PROBE (1024) TG_N_PROBE (128) THREADS (nproc)
-#       PIN (auto : min(1990, RLIMIT_MEMLOCK − 16 MiB))   SKIP_PROFILE (0)   VERIFY_CEILING (1)
+# Env : CTX (8192) CTX_LIST ("8192 32768 65536 131072" — la calibration principale tourne à CTX,
+#       les autres ctx de la liste sont calibrés ensuite ; mettre CTX_LIST="8192" pour l'ancien
+#       comportement mono-ctx) PP_N (2048) TG_N (256) PP_N_PROBE (1024) TG_N_PROBE (128)
+#       THREADS (nproc) PIN (auto : min(1990, RLIMIT_MEMLOCK − 16 MiB))   SKIP_PROFILE (0)   VERIFY_CEILING (1)
 # Déroulé : faits machine → bench off (baseline) → profil → recherche du plafond de bank VRAM
 # (doublage puis recherche binaire, OOM détecté dans le log serveur) → mesure tg/pp/hit par paliers
-# → meilleur bank → machine-<TAG>.env. ~10-20 min.
+# → meilleur bank → calibration par ctx de CTX_LIST (plafond prédit par la pente KV puis recherché
+# localement, + paliers tg/pp/hit) → machine-<TAG>.env. ~10-20 min + ~10-15 min par ctx additionnel.
 set -u
 
 HERE=${HERE:-$(cd "$(dirname "$0")/.." && pwd)}
@@ -61,13 +67,14 @@ MODEL_MIB=$(( $(stat -c %s "$MODEL") / 1048576 ))
 echo "== machine: VRAM=${VRAM} MiB  free RAM=${RAM} MiB  pin=${PIN} MiB  threads=${THREADS}  nextn=${HAS_NEXTN} =="
 
 # ---------- helpers ----------
-run_bench() {  # $1=bank (0 = mode off) $2=PPN $3=TGN → $OUT rempli ; rc = 0 ok, sinon échec serveur
+run_bench() {  # $1=bank (0 = mode off) $2=PPN $3=TGN [$4=CTX override] → $OUT rempli ; rc = 0 ok, sinon échec serveur
+    local CTXO=${4:-$CTX}
     rm -f "$OUT/tg.json" "$OUT/pp.json"   # éviter un vieux tg.json qui ferait passer un OOM pour OK
     if [ "$1" = 0 ]; then
-        CTX=$CTX PP_N=$2 TG_N=$3 THREADS=$THREADS MODEL=$MODEL VERB=${VERB:-1} \
+        CTX=$CTXO PP_N=$2 TG_N=$3 THREADS=$THREADS MODEL=$MODEL VERB=${VERB:-1} \
             "$HERE/tools/bench.sh" off >/dev/null 2>&1 && return 0 || return 1
     else
-        CTX=$CTX PP_N=$2 TG_N=$3 THREADS=$THREADS MODEL=$MODEL PROFILE=$PROFILE CACHE_MIB=$1 VERB=${VERB:-1} \
+        CTX=$CTXO PP_N=$2 TG_N=$3 THREADS=$THREADS MODEL=$MODEL PROFILE=$PROFILE CACHE_MIB=$1 VERB=${VERB:-1} \
             "$HERE/tools/bench.sh" static >/dev/null 2>&1 && return 0 || return 1
     fi
 }
@@ -91,6 +98,38 @@ print("%.1f %.2f %.1f" % (pp, tg, hit))
 PY
 }
 is_oom() { grep -qiE "out of memory|resource allocation failed" "$OUT/server.log" 2>/dev/null; }
+probe_ok() {  # $1=bank $2=ctx → 0 si le serveur démarre sans OOM (sonde courte pp/tg)
+    run_bench "$1" "$PPNP" "$TGNP" "$2" && ! is_oom
+}
+ceiling_at() {  # $1=ctx $2=seed → écho du plafond en MiB (0 si rien ≥ 1024 ne tient) ; LAST_FAIL = premier OOM vu
+    local C=$1 SEED=$2 lo hi mid step OK=0 FAIL=0
+    LAST_FAIL=0
+    if probe_ok "$SEED" "$C"; then
+        OK=$SEED; step=512
+        while :; do
+            [ $(( OK + step )) -le "$CAP" ] || { FAIL=$(( OK + step )); LAST_FAIL=$FAIL; break; }
+            if probe_ok "$(( OK + step ))" "$C"; then OK=$(( OK + step )); step=$(( step * 2 ))
+            else FAIL=$(( OK + step )); LAST_FAIL=$FAIL; break; fi
+        done
+    else
+        # seed en OOM : recherche binaire vers le bas (le KV croît linéairement, le seed est proche)
+        [ "$SEED" -gt 1024 ] || { LAST_FAIL=$SEED; echo 0; return; }
+        lo=1024; hi=$SEED
+        probe_ok "$lo" "$C" || { LAST_FAIL=$lo; echo 0; return; }
+        OK=$lo
+        while [ $(( hi - lo )) -gt 256 ]; do
+            mid=$(( (lo + hi) / 2 ))
+            if probe_ok "$mid" "$C"; then lo=$mid; OK=$mid; else hi=$mid; LAST_FAIL=$mid; fi
+        done
+    fi
+    if [ "$FAIL" != 0 ] && [ $(( FAIL - OK )) -gt 256 ]; then
+        while [ $(( FAIL - OK )) -gt 256 ]; do
+            mid=$(( (OK + FAIL) / 2 ))
+            if probe_ok "$mid" "$C"; then OK=$mid; else FAIL=$mid; LAST_FAIL=$FAIL; fi
+        done
+    fi
+    echo "$OK"
+}
 
 # ---------- 2. baseline off ----------
 echo "== baseline off =="
@@ -163,9 +202,56 @@ if [ -n "$CTXKV" ]; then
     KV8=$(( KVBYTES * 8192 / CTX ))
 fi
 
+# ---------- 5b. calibration par ctx (CTX_LIST) ----------
+# Le KV croît linéairement avec ctx : plafond prédit au ctx C = CEIL − (C − CTX)·KV8/8192.
+# La recherche locale autour de la prediction le VERIFIE et l'affine (mesure réelle, pas
+# extrapolation), puis les paliers tg/pp/hit donnent le bank optimal de chaque ctx.
+CTX_LIST=${CTX_LIST:-"8192 32768 65536 131072"}
+PERCTX=""; SUM_CTX=""
+for C in $CTX_LIST; do
+    K=$(( C / 1024 ))K
+    if [ "$C" -eq "$CTX" ]; then
+        # le ctx principal a déjà été mesuré par le flux ci-dessus : alias _<K>K sur les mêmes valeurs
+        [ "$HAS_MOE" -ge 1 ] && PERCTX+="BANK_MAX_${K}=\${BANK_MAX_${K}:-$CEIL}\nBANK_BEST_${K}=\${BANK_BEST_${K}:-$BEST_BANK}\nBEST_TG_${K}=\${BEST_TG_${K}:-$BEST_TG}\n"
+        continue
+    fi
+    if [ "$HAS_MOE" -lt 1 ]; then continue; fi
+    if [ "${VERIFY_CEILING:-1}" != 1 ] || [ "$CEIL" -le 1024 ]; then
+        echo "note: ctx $C ignoré — pas de plafond mesuré à CTX_REF (VERIFY_CEILING=1 requis)"; continue
+    fi
+    PRED=$(( CEIL - (C - CTX) * KV8 / 8192 ))
+    if [ "$PRED" -lt 1024 ]; then
+        echo "== ctx $C : plafond prédit $PRED MiB < 1024 — ignoré (KV trop lourd) =="; continue
+    fi
+    echo "== ctx $C : plafond de bank (seed $PRED par pente KV, sonde pp=$PPNP tg=$TGNP) =="
+    CEIL_C=$(ceiling_at "$C" "$PRED")
+    echo "  ctx $C : plafond mesuré $CEIL_C MiB"
+    if [ "$CEIL_C" -ge 1024 ]; then
+        POINTS_C=$(python3 - <<PY
+seen = set()
+for b in (1024, 2048, 4096, $CEIL_C - 1024, $CEIL_C - 512, $CEIL_C):
+    if 1024 <= b <= $CEIL_C and b not in seen:
+        seen.add(b); print(b)
+PY
+)
+        BEST_TG_C=-1; BEST_BANK_C=0; BEST_HIT_C=0
+        for b in $POINTS_C; do
+            run_bench "$b" "$PP_N" "$TG_N" "$C" || { echo "  bank $b: failed (ignored)"; continue; }
+            read -r pp tg hit <<<"$(measure)"
+            echo "  bank $b : tg=$tg pp=$pp hit=$hit"
+            awk -v a="$tg" -v b="$BEST_TG_C" 'BEGIN{exit !(a>b)}' && { BEST_TG_C=$tg; BEST_HIT_C=$hit; BEST_BANK_C=$b; }
+        done
+        PERCTX+="BANK_MAX_${K}=\${BANK_MAX_${K}:-$CEIL_C}\nBANK_BEST_${K}=\${BANK_BEST_${K}:-$BEST_BANK_C}\nBEST_TG_${K}=\${BEST_TG_${K}:-$BEST_TG_C}\n"
+        SUM_CTX+="  ctx $C : plafond $CEIL_C, best bank $BEST_BANK_C → tg=$BEST_TG_C hit=$BEST_HIT_C\n"
+    else
+        PERCTX+="BANK_MAX_${K}=\${BANK_MAX_${K}:-0}\n"
+        SUM_CTX+="  ctx $C : plafond $CEIL_C (< 1024, non servable avec cache)\n"
+    fi
+done
+
 # ---------- 6. machine-TAG.env ----------
 cat > "$OUT_ENV" <<EOF
-# calibré le $(date -Is) sur $(hostname) — tools/calibrate.sh $TAG (CTX_REF=$CTX, sonde static sans MTP)
+# calibré le $(date -Is) sur $(hostname) — tools/calibrate.sh $TAG (CTX_REF=$CTX, CTX_LIST="$CTX_LIST", sonde static sans MTP)
 # Une variable déjà exportée dans l'environnement a la priorité sur la valeur calibrée.
 MODEL=\${MODEL:-$MODEL}
 PROFILE=\${PROFILE:-$PROFILE}
@@ -184,10 +270,20 @@ BEST_PP=\${BEST_PP:-$BEST_PP}
 BEST_HIT=\${BEST_HIT:-$BEST_HIT}
 EOF
 
+if [ -n "$PERCTX" ]; then
+    { echo "# calibration par ctx (CTX_LIST) — BANK_BEST_<K>K/BANK_MAX_<K>K (K = ctx/1024) sont"
+      echo "# utilisés tels quels par serve-generic.sh au ctx correspondant ; sinon extrapolation KV."
+      printf '%b' "$PERCTX"; } >> "$OUT_ENV"
+fi
+
 echo "== summary =="
 echo "off baseline      : pp=$OFF_PP tg=$OFF_TG"
 echo "bank ceiling      : $CEIL MiB (CTX=$CTX, KV≈${KV8} MiB/8k tokens)"
 echo "best bank         : $BEST_BANK MiB → tg=$BEST_TG pp=$BEST_PP hit=$BEST_HIT"
+if [ -n "$SUM_CTX" ]; then
+    echo "par ctx calibré  :"
+    printf '%b' "$SUM_CTX"
+fi
 echo "written           : $OUT_ENV"
 echo "examples          : MODEL=$MODEL PROFILE=$PROFILE tools/bench.sh static $([ "$HAS_NEXTN" -gt 0 ] && echo mtp)"
 echo "                  : tools/serve.sh   (qwen)   or   tools/serve-lfm.sh   (lfm) — they source machine-$TAG.env"

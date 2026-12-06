@@ -6,7 +6,10 @@
 # Usage : TAG=<tag> tools/serve-generic.sh   — le menu niche.sh passe TAG et MODEL tout seul.
 # Sans calibrage, bank conservateur 3072 MiB + tools/prof-<TAG>.csv : c'est tools/calibrate.sh
 # <TAG> <GGUF> qui mesure le plafond VRAM réel (BANK_MAX/BANK_BEST) et la pente KV
-# (KV_MIB_PER_8K), écrits dans machine-<TAG>.env (sourcé ci-dessous).
+# (KV_MIB_PER_8K), écrits dans machine-<TAG>.env (sourcé ci-dessous). Calibration multi-ctx
+# (CTX_LIST de calibrate.sh) : BANK_BEST_<K>K/BANK_MAX_<K>K (K = ctx/1024, ex. _32K) sont
+# utilisés tels quels au ctx calibré ; sinon extrapolation de la pente KV au-delà de CTX_REF.
+# DRY_RUN=1 : affiche le bank choisi sans lancer le serveur.
 # Hiérarchie (comme les autres serve) : env exporté > tools/settings-<TAG>.env > machine-<TAG>.env.
 # KV : KVQ= q8_0 | q4_0 (défaut) | f16. Spec : SPEC= (défaut : draft-mtp si le GGUF a des
 # couches nextn — MODEL_HAS_NEXTN écrit par calibrate.sh — sinon ngram-mod ; none désactive).
@@ -71,15 +74,39 @@ if [ -f "$ENVFILE" ]; then
     fi
 fi
 
-# bank : l'optimum MESURÉ quand calibré (BANK_BEST), sinon 3072 MiB conservateur ; au-delà
-# du contexte de référence la pente KV mesurée le fait fondre ; BANK_MAX (plafond calibré) borne.
-BANK=${BANK_OVERRIDE:-${BANK_BEST:-3072}}
-CTXR=${CTX_REF:-8192}
-if [ "${KV_MIB_PER_8K:-0}" -gt 0 ] 2>/dev/null && [ "$CTX" -gt "$CTXR" ]; then
-    BANK=$(( BANK - (CTX - CTXR) / 8192 * KV_MIB_PER_8K ))
+# bank : valeur MESURÉE pour exactement ce ctx quand la calibration multi-ctx a produit
+# BANK_BEST_<K>K (K = ctx/1024, ex. _32K) ; sinon BANK_BEST fondu de la pente KV mesurée
+# au-delà de CTX_REF ; sinon 3072 MiB conservateur. Plafond : BANK_MAX_<K>K de ce ctx,
+# sinon le plus petit plafond calibré ≥ ctx, sinon BANK_MAX (ctx ≤ CTX_REF seulement).
+BANK=${BANK_OVERRIDE:-}
+KS=$(( CTX / 1024 ))K
+if [ -z "$BANK" ]; then
+    BNAME=BANK_BEST_${KS}
+    BANK=${!BNAME:-}
+fi
+if [ -z "$BANK" ]; then
+    BANK=${BANK_BEST:-3072}
+    CTXR=${CTX_REF:-8192}
+    if [ "${KV_MIB_PER_8K:-0}" -gt 0 ] 2>/dev/null && [ "$CTX" -gt "$CTXR" ]; then
+        BANK=$(( BANK - (CTX - CTXR) / 8192 * KV_MIB_PER_8K ))
+    fi
 fi
 [ "$BANK" -ge 1024 ] || BANK=1024
-[ -n "${BANK_MAX:-}" ] && [ "$BANK" -gt "$BANK_MAX" ] && BANK=$BANK_MAX
+MAXV=""
+MNAME=BANK_MAX_${KS}
+MAXV=${!MNAME:-}
+if [ -z "$MAXV" ] || [ "$MAXV" -le 0 ] 2>/dev/null; then
+    MAXV=""; bestctx=0
+    for v in $(compgen -A variable BANK_MAX_ 2>/dev/null); do
+        k=${v#BANK_MAX_}; k=${k%K}
+        case "$k" in ''|*[!0-9]*) continue ;; esac
+        vc=$(( k * 1024 ))
+        [ "$vc" -ge "$CTX" ] || continue
+        if [ "$bestctx" = 0 ] || [ "$vc" -lt "$bestctx" ]; then bestctx=$vc; MAXV=${!v}; fi
+    done
+fi
+if [ -n "$MAXV" ] && [ "$MAXV" -gt 0 ] 2>/dev/null && [ "$BANK" -gt "$MAXV" ]; then BANK=$MAXV; fi
+[ "$CTX" -le "${CTX_REF:-8192}" ] && [ -n "${BANK_MAX:-}" ] && [ "$BANK" -gt "$BANK_MAX" ] && BANK=$BANK_MAX
 
 SPEC=${SPEC:-}
 if [ -z "$SPEC" ]; then
@@ -120,6 +147,10 @@ if [ "$IS_MOE" -ge 1 ]; then
 else
     MOEARGS=""
     echo "llama-server dense, no MoE cache ($TAG): CTX=$CTX spec=${SPEC:-none} http://$HOST:$PORT (Ctrl-C to stop)"
+fi
+if [ "${DRY_RUN:-0}" = 1 ]; then
+    echo "DRY_RUN=1 : paramètres choisis sans lancer le serveur : TAG=$TAG CTX=$CTX bank=${BANK} MiB pin=${PIN} MiB profile=$PROFILE spec=${SPEC:-none} moe_gen=$MOE_GEN"
+    exit 0
 fi
 # retry OOM VRAM (bank −512) comme dans serve-lfm.sh — voir commentaires là-bas. Dense : pas de
 # bank à baisser, pas de retry (l'OOM d'un dense vient du KV/CTX, pas d'un paramètre réglable ici).

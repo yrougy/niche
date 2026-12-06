@@ -122,12 +122,13 @@ MODELS = [
          split=2,
          serve="serve-qwen4.sh", envfile="machine-qwen4.env", mtp=True, ctx_defaut=8192,
          ctxs=[(4096, "KV≈61 MiB — un peu plus de place pour le bank"),
-               (8192, "calibré 2026-12-05 : bank 4864 optimal (tg 32.1), plafond 5888"),
-               (16384, "KV≈242 MiB — le bank fond d'~121 MiB par 8k"),
-               (32768, "KV≈484 MiB — surveille le hit rate"),
-               (65536, "KV≈968 MiB — bank ~4017 MiB (plancher 1024 si OOM), tg en baisse"),
-               (131072, "KV≈1936 MiB — bank ~3049 MiB, hit rate à surveiller ; natif 1M")],
-         mesure={"UD-IQ2_XXS": "tg 32.1 mesuré 05/12 — bank 4864, hit 99.8 %"}),
+               (8192, "calibré 2026-12-06 : bank 4864 optimal (tg 32.1), plafond 5888"),
+               (16384, "KV≈242 MiB — le bank fond d'~121 MiB par 8k (non calibré, extrapolé)"),
+               (32768, "calibré 2026-12-06 : bank 5525 = plafond (tg 31.4, hit 100 %)"),
+               (65536, "calibré 2026-12-06 : bank 5297 = plafond (tg 31.3, hit 100 %)"),
+               (131072, "calibré 2026-12-06 : bank 4585 = plafond (tg 31.2, hit 99.5 %) ; natif 1M")],
+         mesure={"UD-IQ2_XXS": "tg 32.1 mesuré 06/12 — bank 4864, hit 99.8 % ; multi-ctx calibré "
+                               "32k/64k/128k : bank 5525/5297/4585, tg 31.4/31.3/31.2"}),
 ]
 BRANCHE = "moe-expert-cache-v111"
 FORK = "https://github.com/yrougy/llama-moe-cache.git"
@@ -710,7 +711,8 @@ def build_step(ui, info) -> bool:
 
 
 def calibrate_step(ui, info, prets):
-    """calibrate.sh par modèle : plafond de bank, pin, profil de routage → machine-<tag>.env."""
+    """calibrate.sh par modèle : plafond de bank, pin, profil de routage → machine-<tag>.env.
+    Multi-ctx (CTX_LIST, défaut 8k+32k+64k+128k) : BANK_BEST_<K>K/BANK_MAX_<K>K par ctx."""
     if not prets or not info["bin"].is_file():
         ui.warn("calibration skipped (no ready model or no binary)")
         return
@@ -721,7 +723,7 @@ def calibrate_step(ui, info, prets):
         envf = HERE / m["envfile"]
         if envf.is_file():
             ui.ok(f"{tag}: settings already calibrated ({envf.name}) — re-run calibration only if GPU/RAM changed or the quant changed")
-        if ui.ask(f"calibrate {tag} (bank/pin/profile measurements, ~10 min, GPU busy)?",
+        if ui.ask(f"calibrate {tag} (bank/pin/profile measurements: 8k + 32k/64k/128k, ~10-60 min, GPU busy)?",
                   ["calibrate", "skip"], "skip") == "calibrate":
             rc = ui.run([str(HERE / "calibrate.sh"), tag, str(prets[tag])], cwd=str(ROOT))
             ui.ok(f"calibration {tag}: {HERE / ('machine-' + tag + '.env')}") if rc == 0 else \
